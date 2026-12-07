@@ -19,7 +19,7 @@
 
 **Рекомендуемый способ** — готовый AppImage:
 
-[Скачать LiquidityMonitor-x86_64.AppImage](https:/kotiksgame/github.com//releases/latest)
+[Скачать LiquidityMonitor-x86_64.AppImage](https://github.com/kotiksgame/Liquidity-Monitor-Linux/releases)
 
 ### Как запустить
 
