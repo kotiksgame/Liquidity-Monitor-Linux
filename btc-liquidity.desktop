@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=BTC ликвидность
+Comment=График биткоина и лимитные скопления
+Exec=/home/KOT/bin/liquidity-chart/btc-liquidity
+Path=/home/KOT/bin/Traiding/liquidity-chart
+Icon=/home/KOT/bin/Traiding/liquidity-chart/icon.png
+Terminal=false
+Categories=Office;Finance;
+StartupWMClass=btc-liquidity
+Keywords=bitcoin;orderbook;liquidity;
