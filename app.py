@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """График биткоина и карта лимитных скоплений.
 
-Жёлтые клетки — объём лимитных ордеров: тусклые это мало, яркие это крупная
+Жёлтые полосы — объём лимитных ордеров: тусклые это мало, яркие это крупная
 стенка. Свечи — Binance спот. Стакан суммируется с Binance (спот и фьючерсы),
 Bybit, OKX, Kraken, Coinbase и Gate.
 
@@ -269,11 +269,6 @@ class Chart(Gtk.DrawingArea):
             "sec": sec,
         }
 
-        heat, grid = self._ensure_heat(plot, t0, t1, p0, p1)
-        if heat is not None:
-            ctx.set_source_surface(heat, px, py)
-            ctx.paint()
-
         self._live_strips(ctx, plot, p0, p1)
         self._grid(ctx, plot, t0, t1, p0, p1)
         ctx.save()
@@ -291,11 +286,11 @@ class Chart(Gtk.DrawingArea):
                 ctx,
                 px + 16,
                 py + 14,
-                "Собираю стаканы… жёлтые клетки появятся у правого края",
+                "Собираю стаканы… жёлтые полосы появятся у правого края",
                 11,
                 (0.78, 0.72, 0.48),
             )
-        self._hover(ctx, plot, t0, t1, p0, p1, grid)
+        self._hover(ctx, plot, p0, p1)
         return False
 
     def _ensure_heat(self, plot, t0, t1, p0, p1):
@@ -517,26 +512,24 @@ class Chart(Gtk.DrawingArea):
         for index, line in enumerate(lines[1:]):
             self._label(ctx, x + 8, y + 24 + index * 16, line, 10, (1.0, 0.92, 0.55))
 
-    def _hover(self, ctx, plot, t0, t1, p0, p1, grid):
-        if not self.hover or not grid:
+    def _hover(self, ctx, plot, p0, p1):
+        if not self.hover:
             return
         hx, hy = self.hover
         px, py, pw, ph = plot
-        if not (px <= hx <= px + pw and py <= hy <= py + ph):
+        if not (px <= hx <= px + pw and py <= hy <= py + ph) or p1 <= p0:
             return
-        cols, rows, values = grid
-        col = min(cols - 1, max(0, int((hx - px) / pw * cols)))
-        row = min(rows - 1, max(0, int((hy - py) / ph * rows)))
-        usd = values[row * cols + col]
-        price = p1 - (row + 0.5) / rows * (p1 - p0)
-        moment = t0 + (col + 0.5) / cols * (t1 - t0)
-        ctx.set_source_rgba(1, 0.95, 0.75, 0.35)
-        ctx.set_line_width(1)
-        cell_w = pw / cols
-        cell_h = ph / rows
-        ctx.rectangle(px + col * cell_w, py + row * cell_h, cell_w, cell_h)
-        ctx.stroke()
-        text = f"{fmt_price(price)}    {_fmt_tick(moment, t1 - t0)}"
+        span = p1 - p0
+        price = p1 - (hy - py) / ph * span
+        usd = 0.0
+        packed = self._book_rows(ph, p0, p1)
+        if packed:
+            rows, buckets, _ref, span = packed
+            row = int((p1 - price) / span * rows)
+            if 0 <= row < rows:
+                usd = buckets[row]
+                price = p1 - (row + 0.5) / rows * span
+        text = fmt_price(price)
         if usd > 0:
             btc = usd / price if price else 0
             text += f"\n{fmt_usd(usd)}    {btc:.2f} BTC"
@@ -796,7 +789,7 @@ class MainWindow(Gtk.Window):
         hint.set_margin_top(2)
         hint.set_markup(
             '<span size="8800" foreground="#8b939e">'
-            "Жёлтые клетки — лимиты в стакане: тусклые это малый объём, яркие — крупное скопление. "
+            "Жёлтые полосы — лимиты в стакане: тусклые это малый объём, яркие — крупное скопление. "
             "Колесо меняет масштаб времени, Ctrl+колесо — цены, перетаскивание сдвигает график, "
             "двойной щелчок возвращает к текущей цене. Прошлый стакан биржи не отдают — карта пишется на этом компьютере."
             "</span>"
