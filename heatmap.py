@@ -116,6 +116,90 @@ def fmt_price(price: float) -> str:
     return f"{price:,.1f}".replace(",", " ")
 
 
+# Сколько плотность стоит. Биржа возраст отдельной заявки не отдаёт:
+# считаем по своим снимкам, пока объём на этой цене не срезали.
+DWELL_FLOOR = 250_000.0
+DWELL_KEEP = 0.40
+DWELL_GAP_MS = 5 * 60 * 1000
+DWELL_WEAK_MS = 45 * 1000
+DWELL_STRIDE = 5
+
+
+def fmt_age(seconds: float) -> str:
+    """Коротко: 12м, 1ч 20м, 6ч."""
+    seconds = int(max(0, seconds))
+    if seconds < 60:
+        return "<1м"
+    minutes = seconds // 60
+    if minutes < 60:
+        return f"{minutes}м"
+    hours, rest = divmod(minutes, 60)
+    if hours < 6 and rest >= 20:
+        return f"{hours}ч {rest}м"
+    return f"{hours}ч"
+
+
+def age_rgb(seconds: float) -> tuple[float, float, float]:
+    """Недавняя плотность тусклая, та что стоит часами — яркая."""
+    if seconds < 20 * 60:
+        return (0.55, 0.48, 0.38)
+    if seconds < 2 * 3600:
+        return (0.95, 0.78, 0.32)
+    return (1.0, 0.95, 0.72)
+
+
+def buckets_100(pairs) -> dict[int, float]:
+    """Сумма в долларах по уровням, как в биржевой книге: шаг $100."""
+    buckets: dict[int, float] = {}
+    for bin_id, usd in pairs:
+        if usd <= 0:
+            continue
+        price = (bin_id + 0.5) * BIN
+        key = int(price // 100) * 100
+        buckets[key] = buckets.get(key, 0.0) + usd
+    return buckets
+
+
+def note_dwell(dwell, dwell_ts: int, ts_ms: int, buckets: dict[int, float]):
+    """Продлить жизнь уровней. Срез больше чем на 60% и пауза дольше 45 с начинают отсчёт заново.
+
+    Возвращает (новое состояние, ts). Состояние: цена -> (since_ms, якорь объёма, weak_since).
+    """
+    gap = bool(dwell_ts) and ts_ms - dwell_ts > DWELL_GAP_MS
+    previous = {} if gap else dwell
+    dt = 2.0 if not dwell_ts else max(1.0, (ts_ms - dwell_ts) / 1000.0)
+    updated = {}
+    seen = set()
+    for price, usd in buckets.items():
+        if usd < DWELL_FLOOR:
+            continue
+        seen.add(price)
+        prev = previous.get(price)
+        if prev is None:
+            updated[price] = (ts_ms, usd, 0)
+            continue
+        since, anchor, weak_since = prev
+        tau = 30.0 if usd >= anchor else 1800.0
+        alpha = 1.0 - math.exp(-dt / tau)
+        anchor = anchor + (usd - anchor) * alpha
+        if usd >= DWELL_KEEP * anchor:
+            updated[price] = (since, anchor, 0)
+        else:
+            weak_since = weak_since or ts_ms
+            if ts_ms - weak_since >= DWELL_WEAK_MS:
+                updated[price] = (ts_ms, usd, 0)
+            else:
+                updated[price] = (since, anchor, weak_since)
+    for price, prev in previous.items():
+        if price in seen:
+            continue
+        since, anchor, weak_since = prev
+        weak_since = weak_since or ts_ms
+        if ts_ms - weak_since < DWELL_WEAK_MS:
+            updated[price] = (since, anchor, weak_since)
+    return updated, ts_ms
+
+
 class HeatStore:
     """Снимки суммарного стакана. Биржи прошлый стакан не отдают — пишем сами."""
 
@@ -130,6 +214,14 @@ class HeatStore:
         )
         self._load()
         self._last_prune = time.time()
+        self.dwell: dict[int, tuple[int, float, int]] = {}
+        self._dwell_ts = 0
+        self._dwell_origin = 0
+        self._dwell_ready = False
+        self._dwell_thread = threading.Thread(
+            target=self._rebuild_dwell, name="dwell", daemon=True
+        )
+        self._dwell_thread.start()
 
     def _load(self) -> None:
         cutoff = int((time.time() - 18 * 3600) * 1000)
@@ -188,6 +280,54 @@ class HeatStore:
                 )
                 self._last_prune = now
             self.db.commit()
+            if self._dwell_ready and ts_ms > self._dwell_ts:
+                buckets = buckets_100(levels.items())
+                self.dwell, self._dwell_ts = note_dwell(
+                    self.dwell, self._dwell_ts, ts_ms, buckets
+                )
+
+    def dwell_ready(self) -> bool:
+        with self.lock:
+            return self._dwell_ready
+
+    def dwell_table(self) -> dict[int, tuple[float, bool]]:
+        """Цена $100 -> (секунды непрерывной жизни, уже стоял в начале записи)."""
+        with self.lock:
+            if not self._dwell_ts:
+                return {}
+            now = self._dwell_ts
+            origin = self._dwell_origin
+            return {
+                price: ((now - since) / 1000.0, since <= origin + SAMPLE_MS)
+                for price, (since, _anchor, _weak) in self.dwell.items()
+            }
+
+    def _rebuild_dwell(self) -> None:
+        try:
+            with self.lock:
+                snaps = list(self.mem[::DWELL_STRIDE])
+                if self.mem and (not snaps or snaps[-1][0] != self.mem[-1][0]):
+                    snaps.append(self.mem[-1])
+            dwell: dict[int, tuple[int, float, int]] = {}
+            dwell_ts = 0
+            origin = snaps[0][0] if snaps else 0
+            for ts, blob in snaps:
+                dwell, dwell_ts = note_dwell(dwell, dwell_ts, ts, buckets_100(iter_levels(blob)))
+            with self.lock:
+                for ts, blob in self.mem:
+                    if ts <= dwell_ts:
+                        continue
+                    dwell, dwell_ts = note_dwell(
+                        dwell, dwell_ts, ts, buckets_100(iter_levels(blob))
+                    )
+                self.dwell = dwell
+                self._dwell_ts = dwell_ts
+                self._dwell_origin = origin
+                self._dwell_ready = True
+        except Exception:
+            import traceback
+
+            traceback.print_exc()
 
     def window(self, t0: float, t1: float) -> list[tuple[int, bytes]]:
         left = int(t0 * 1000) - SAMPLE_MS
