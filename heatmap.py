@@ -362,8 +362,7 @@ def _upper(rows, ts: int) -> int:
     return lo
 
 
-def top_clusters(blob: bytes, limit: int = 6) -> list[dict]:
-    """Крупные уровни шагом $100, как в биржевой книге, без склейки всего стакана."""
+def _cluster_buckets(blob: bytes) -> list[tuple[int, float]]:
     buckets: dict[int, float] = {}
     for bin_id, usd in iter_levels(blob):
         if usd < 50_000:
@@ -371,12 +370,36 @@ def top_clusters(blob: bytes, limit: int = 6) -> list[dict]:
         price = (bin_id + 0.5) * BIN
         key = int(price // 100) * 100
         buckets[key] = buckets.get(key, 0.0) + usd
-    ranked = sorted(buckets.items(), key=lambda item: item[1], reverse=True)
+    return sorted(buckets.items(), key=lambda item: item[1], reverse=True)
+
+
+def _pick_spaced(ranked, limit: int, accept) -> list[tuple[int, float]]:
     picked: list[tuple[int, float]] = []
     for price, usd in ranked:
+        if not accept(price):
+            continue
         if any(abs(price - prev) < 1500 for prev, _usd in picked):
             continue
         picked.append((price, usd))
         if len(picked) >= limit:
             break
+    return picked
+
+
+def top_clusters(blob: bytes, limit: int = 6) -> list[dict]:
+    """Крупные уровни шагом $100, как в биржевой книге, без склейки всего стакана."""
+    picked = _pick_spaced(_cluster_buckets(blob), limit, lambda _price: True)
     return [{"price": float(price), "usd": usd} for price, usd in picked]
+
+
+def side_clusters(blob: bytes, mid: float, per_side: int = 4) -> list[dict]:
+    """Крупные уровни отдельно выше цены и ниже. Иначе нижние стенки занимают весь список."""
+    ranked = _cluster_buckets(blob)
+    above = _pick_spaced(ranked, per_side, lambda price: price >= mid)
+    below = _pick_spaced(ranked, per_side, lambda price: price + 100 <= mid)
+    above.sort(key=lambda item: item[0], reverse=True)
+    below.sort(key=lambda item: item[0], reverse=True)
+    rows = []
+    for price, usd in above + below:
+        rows.append({"price": float(price), "usd": usd, "above": price >= mid})
+    return rows

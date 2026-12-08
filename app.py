@@ -50,7 +50,7 @@ from heatmap import (
     heat_strength,
     iter_levels,
     reference,
-    top_clusters,
+    side_clusters,
 )
 
 TF = (
@@ -280,11 +280,12 @@ class Chart(Gtk.DrawingArea):
         self._candles(ctx, candles, sec, t0, t1, p0, p1, plot)
         self._price_line(ctx, candles, t0, t1, p0, p1, plot)
         ctx.restore()
-        self._age_marks(ctx, plot, p0, p1)
+        last = candles[-1][4] if candles else pmid
+        self._age_marks(ctx, plot, p0, p1, last)
         self._axes(ctx, plot, t0, t1, p0, p1, candles, lane)
         self._book_squares(ctx, lane, p0, p1)
         self._legend(ctx, plot)
-        self._walls(ctx, plot)
+        self._walls(ctx, plot, last)
         if not win.store.count():
             self._label(
                 ctx,
@@ -494,8 +495,8 @@ class Chart(Gtk.DrawingArea):
             ctx.fill()
         self._label(ctx, x + 172, y, "много", 9, (1.0, 0.95, 0.7))
 
-    def _age_marks(self, ctx, plot, p0, p1):
-        """У крупных уровней — сколько эта плотность уже стоит."""
+    def _age_marks(self, ctx, plot, p0, p1, mid):
+        """У крупных уровней выше и ниже цены — сколько эта плотность уже стоит."""
         blob = self.window.latest_blob()
         packed = self._book_rows(plot[3], p0, p1)
         if not blob or not packed:
@@ -505,13 +506,11 @@ class Chart(Gtk.DrawingArea):
         if not dwell or span <= 0:
             return
         px, py, pw, ph = plot
-        for item in top_clusters(blob, 5):
+        for item in side_clusters(blob, mid, 4):
             info = dwell.get(int(item["price"]))
             if not info:
                 continue
             seconds, plus = info
-            if seconds < 15 * 60:
-                continue
             price = item["price"] + 50
             if price < p0 or price > p1:
                 continue
@@ -533,11 +532,11 @@ class Chart(Gtk.DrawingArea):
             ctx.fill()
             self._label(ctx, x, top, label, 9, age_rgb(seconds))
 
-    def _walls(self, ctx, plot):
+    def _walls(self, ctx, plot, mid):
         blob = self.window.latest_blob()
         if not blob:
             return
-        clusters = top_clusters(blob, 5)
+        clusters = side_clusters(blob, mid, 4)
         if not clusters:
             return
         dwell = self.window.store.dwell_table()
