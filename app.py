@@ -3,7 +3,8 @@
 """График биткоина и карта лимитных скоплений.
 
 Жёлтые полосы — объём лимитных ордеров: тусклые это мало, яркие это крупная
-стенка. Свечи — Binance спот. Стакан суммируется с Binance (спот и фьючерсы),
+стенка. Время у уровня — сколько эта плотность стоит без сильного съёма.
+Свечи — Binance спот. Стакан суммируется с Binance (спот и фьючерсы),
 Bybit, OKX, Kraken, Coinbase и Gate.
 
 Биржи не отдают прошлый стакан бесплатно, поэтому карта пишется здесь,
@@ -40,7 +41,9 @@ from heatmap import (
     SAMPLE_MS,
     HeatStore,
     _lerp,
+    age_rgb,
     data_dir,
+    fmt_age,
     fmt_price,
     fmt_usd,
     heat_rgba,
@@ -277,6 +280,7 @@ class Chart(Gtk.DrawingArea):
         self._candles(ctx, candles, sec, t0, t1, p0, p1, plot)
         self._price_line(ctx, candles, t0, t1, p0, p1, plot)
         ctx.restore()
+        self._age_marks(ctx, plot, p0, p1)
         self._axes(ctx, plot, t0, t1, p0, p1, candles, lane)
         self._book_squares(ctx, lane, p0, p1)
         self._legend(ctx, plot)
@@ -490,6 +494,45 @@ class Chart(Gtk.DrawingArea):
             ctx.fill()
         self._label(ctx, x + 172, y, "много", 9, (1.0, 0.95, 0.7))
 
+    def _age_marks(self, ctx, plot, p0, p1):
+        """У крупных уровней — сколько эта плотность уже стоит."""
+        blob = self.window.latest_blob()
+        packed = self._book_rows(plot[3], p0, p1)
+        if not blob or not packed:
+            return
+        rows, buckets, ref, span = packed
+        dwell = self.window.store.dwell_table()
+        if not dwell or span <= 0:
+            return
+        px, py, pw, ph = plot
+        for item in top_clusters(blob, 5):
+            info = dwell.get(int(item["price"]))
+            if not info:
+                continue
+            seconds, plus = info
+            if seconds < 15 * 60:
+                continue
+            price = item["price"] + 50
+            if price < p0 or price > p1:
+                continue
+            row = int((p1 - price) / span * rows)
+            usd = buckets[row] if 0 <= row < rows else item["usd"]
+            share = heat_strength(usd, ref, self.window.gamma)
+            reach = 12 + share * pw * 0.62
+            label = fmt_age(seconds) + ("+" if plus else "")
+            tw, th = self._label_size(ctx, label, 9)
+            y_mid = _y(price, plot, p0, p1)
+            x = px + pw - reach - tw - 8
+            if x < px + 8:
+                x = px + 8
+            top = y_mid - th / 2
+            if top < py or top + th > py + ph:
+                continue
+            ctx.set_source_rgba(0.03, 0.035, 0.045, 0.78)
+            ctx.rectangle(x - 3, top - 1, tw + 6, th + 2)
+            ctx.fill()
+            self._label(ctx, x, top, label, 9, age_rgb(seconds))
+
     def _walls(self, ctx, plot):
         blob = self.window.latest_blob()
         if not blob:
@@ -497,20 +540,34 @@ class Chart(Gtk.DrawingArea):
         clusters = top_clusters(blob, 5)
         if not clusters:
             return
+        dwell = self.window.store.dwell_table()
+        ready = self.window.store.dwell_ready()
         px, py, _pw, _ph = plot
-        lines = ["крупные уровни"]
-        for item in clusters:
-            lines.append(f"{fmt_price(item['price'])}   {fmt_usd(item['usd'])}")
-        width = 168
-        height = 16 + 16 * len(lines)
+        width = 236
+        height = 22 + 16 * len(clusters)
         x = px + 12
         y = py + 10
         ctx.set_source_rgba(0.03, 0.035, 0.045, 0.78)
         ctx.rectangle(x, y, width, height)
         ctx.fill()
-        self._label(ctx, x + 8, y + 6, lines[0], 9, (0.55, 0.58, 0.64))
-        for index, line in enumerate(lines[1:]):
-            self._label(ctx, x + 8, y + 24 + index * 16, line, 10, (1.0, 0.92, 0.55))
+        self._label(ctx, x + 8, y + 4, "крупные уровни", 9, (0.55, 0.58, 0.64))
+        self._label(ctx, x + width - 8, y + 4, "стоит", 9, (0.55, 0.58, 0.64), "right")
+        for index, item in enumerate(clusters):
+            row_y = y + 22 + index * 16
+            text = f"{fmt_price(item['price'])}   {fmt_usd(item['usd'])}"
+            self._label(ctx, x + 8, row_y, text, 10, (1.0, 0.92, 0.55))
+            info = dwell.get(int(item["price"]))
+            if info:
+                seconds, plus = info
+                clock = fmt_age(seconds) + ("+" if plus else "")
+                color = age_rgb(seconds)
+            elif ready:
+                clock = "—"
+                color = (0.45, 0.42, 0.36)
+            else:
+                clock = "…"
+                color = (0.45, 0.42, 0.36)
+            self._label(ctx, x + width - 8, row_y, clock, 10, color, "right")
 
     def _hover(self, ctx, plot, p0, p1):
         if not self.hover:
@@ -533,6 +590,22 @@ class Chart(Gtk.DrawingArea):
         if usd > 0:
             btc = usd / price if price else 0
             text += f"\n{fmt_usd(usd)}    {btc:.2f} BTC"
+            table = self.window.store.dwell_table()
+            key = int(price // 100) * 100
+            info = table.get(key)
+            if info is None:
+                info = max(
+                    (
+                        candidate
+                        for level, candidate in table.items()
+                        if abs(level + 50 - price) <= 200
+                    ),
+                    default=None,
+                    key=lambda item: item[0],
+                )
+            if info:
+                seconds, plus = info
+                text += "\nстоит " + fmt_age(seconds) + ("+" if plus else "")
         self._bubble(ctx, hx + 14, hy + 14, text, px, py, pw, ph)
 
     def _bubble(self, ctx, x, y, text, px, py, pw, ph):
@@ -789,9 +862,9 @@ class MainWindow(Gtk.Window):
         hint.set_margin_top(2)
         hint.set_markup(
             '<span size="8800" foreground="#8b939e">'
-            "Жёлтые полосы — лимиты в стакане: тусклые это малый объём, яркие — крупное скопление. "
-            "Колесо меняет масштаб времени, Ctrl+колесо — цены, перетаскивание сдвигает график, "
-            "двойной щелчок возвращает к текущей цене. Прошлый стакан биржи не отдают — карта пишется на этом компьютере."
+            "Жёлтые полосы — объём в стакане: тусклые мало, яркие много. "
+            "Время у уровня — сколько он стоит без сильного съёма; плюс — уже стоял, когда началась запись. "
+            "Колесо меняет масштаб времени, Ctrl+колесо — цены, двойной щелчок возвращает к текущей цене."
             "</span>"
         )
         hint.set_line_wrap(True)
@@ -1001,7 +1074,13 @@ class MainWindow(Gtk.Window):
         self._grab_tries += 1
         _tf, candles, _err = self.candles.snapshot()
         live = any(feed.stats()["state"] == "live" for feed in self.hub.feeds)
-        ready = live and self.store.count() >= 1 and len(candles) > 10 and self._grab_tries >= 12
+        ready = (
+            live
+            and self.store.count() >= 1
+            and len(candles) > 10
+            and self._grab_tries >= 12
+            and self.store.dwell_ready()
+        )
         if not ready and self._grab_tries < 46:
             return True
         while Gtk.events_pending():
