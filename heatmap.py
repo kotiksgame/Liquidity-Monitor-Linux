@@ -123,10 +123,11 @@ DWELL_KEEP = 0.40
 DWELL_GAP_MS = 5 * 60 * 1000
 DWELL_WEAK_MS = 45 * 1000
 DWELL_STRIDE = 5
+DWELL_KEEP_DAYS = 14
 
 
 def fmt_age(seconds: float) -> str:
-    """Коротко: 12м, 1ч 20м, 6ч."""
+    """Коротко: 12м, 4ч 20м, 15ч, 2д 5ч."""
     seconds = int(max(0, seconds))
     if seconds < 60:
         return "<1м"
@@ -134,9 +135,14 @@ def fmt_age(seconds: float) -> str:
     if minutes < 60:
         return f"{minutes}м"
     hours, rest = divmod(minutes, 60)
-    if hours < 6 and rest >= 20:
-        return f"{hours}ч {rest}м"
-    return f"{hours}ч"
+    if hours < 24:
+        if hours < 6 and rest >= 20:
+            return f"{hours}ч {rest}м"
+        return f"{hours}ч"
+    days, hours = divmod(hours, 24)
+    if hours:
+        return f"{days}д {hours}ч"
+    return f"{days}д"
 
 
 def age_rgb(seconds: float) -> tuple[float, float, float]:
@@ -212,12 +218,17 @@ class HeatStore:
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS snaps (ts INTEGER PRIMARY KEY, blob BLOB NOT NULL)"
         )
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS dwell_log (ts INTEGER PRIMARY KEY, blob BLOB NOT NULL)"
+        )
         self._load()
         self._last_prune = time.time()
         self.dwell: dict[int, tuple[int, float, int]] = {}
         self._dwell_ts = 0
         self._dwell_origin = 0
         self._dwell_ready = False
+        row = self.db.execute("SELECT MAX(ts) FROM dwell_log").fetchone()
+        self._dwell_log_ts = int(row[0] or 0)
         self._dwell_thread = threading.Thread(
             target=self._rebuild_dwell, name="dwell", daemon=True
         )
@@ -240,6 +251,15 @@ class HeatStore:
 
     def span_seconds(self) -> float:
         with self.lock:
+            if len(self.mem) < 2:
+                return 0.0
+            return (self.mem[-1][0] - self.mem[0][0]) / 1000.0
+
+    def recorded_seconds(self) -> float:
+        """Сколько уже копим время жизни: журнал дольше, чем оперативная карта."""
+        with self.lock:
+            if self._dwell_origin and self._dwell_ts > self._dwell_origin:
+                return (self._dwell_ts - self._dwell_origin) / 1000.0
             if len(self.mem) < 2:
                 return 0.0
             return (self.mem[-1][0] - self.mem[0][0]) / 1000.0
@@ -273,10 +293,23 @@ class HeatStore:
                 (ts_ms, blob),
             )
             now = time.time()
+            stride_ms = DWELL_STRIDE * SAMPLE_MS
+            if ts_ms - self._dwell_log_ts >= stride_ms:
+                buckets = buckets_100(levels.items())
+                kept = {price: usd for price, usd in buckets.items() if usd >= DWELL_FLOOR}
+                self.db.execute(
+                    "INSERT OR REPLACE INTO dwell_log (ts, blob) VALUES (?, ?)",
+                    (ts_ms, pack_levels(kept)),
+                )
+                self._dwell_log_ts = ts_ms
             if now - self._last_prune > 3600:
                 self.db.execute(
                     "DELETE FROM snaps WHERE ts < ?",
                     (int((now - 36 * 3600) * 1000),),
+                )
+                self.db.execute(
+                    "DELETE FROM dwell_log WHERE ts < ?",
+                    (int((now - DWELL_KEEP_DAYS * 86400) * 1000),),
                 )
                 self._last_prune = now
             self.db.commit()
@@ -297,22 +330,64 @@ class HeatStore:
                 return {}
             now = self._dwell_ts
             origin = self._dwell_origin
+            slack = DWELL_STRIDE * SAMPLE_MS
             return {
-                price: ((now - since) / 1000.0, since <= origin + SAMPLE_MS)
+                price: ((now - since) / 1000.0, since <= origin + slack)
                 for price, (since, _anchor, _weak) in self.dwell.items()
             }
 
+    def _write_dwell_log(self, rows: list[tuple[int, bytes]]) -> None:
+        if not rows:
+            return
+        with self.lock:
+            self.db.executemany(
+                "INSERT OR REPLACE INTO dwell_log (ts, blob) VALUES (?, ?)",
+                rows,
+            )
+            self.db.commit()
+            self._dwell_log_ts = max(self._dwell_log_ts, rows[-1][0])
+
+    def _backfill_dwell_log(self) -> None:
+        """Сжать уже записанные стаканы в журнал времени. Полные снимки живут 36 ч, журнал — дни."""
+        with self.lock:
+            last = int(self._dwell_log_ts)
+        source = sqlite3.connect(str(self.path))
+        try:
+            source.execute("PRAGMA query_only=ON")
+            cursor = source.execute(
+                "SELECT ts, blob FROM snaps WHERE ts > ? ORDER BY ts", (last,)
+            )
+            batch: list[tuple[int, bytes]] = []
+            prev = last
+            stride_ms = DWELL_STRIDE * SAMPLE_MS
+            for ts, blob in cursor:
+                ts = int(ts)
+                if prev and ts - prev < stride_ms:
+                    continue
+                buckets = buckets_100(iter_levels(blob))
+                kept = {price: usd for price, usd in buckets.items() if usd >= DWELL_FLOOR}
+                batch.append((ts, pack_levels(kept)))
+                prev = ts
+                if len(batch) >= 400:
+                    self._write_dwell_log(batch)
+                    batch = []
+            self._write_dwell_log(batch)
+        finally:
+            source.close()
+
     def _rebuild_dwell(self) -> None:
         try:
+            self._backfill_dwell_log()
             with self.lock:
-                snaps = list(self.mem[::DWELL_STRIDE])
-                if self.mem and (not snaps or snaps[-1][0] != self.mem[-1][0]):
-                    snaps.append(self.mem[-1])
+                rows = self.db.execute(
+                    "SELECT ts, blob FROM dwell_log ORDER BY ts"
+                ).fetchall()
             dwell: dict[int, tuple[int, float, int]] = {}
             dwell_ts = 0
-            origin = snaps[0][0] if snaps else 0
-            for ts, blob in snaps:
-                dwell, dwell_ts = note_dwell(dwell, dwell_ts, ts, buckets_100(iter_levels(blob)))
+            origin = int(rows[0][0]) if rows else 0
+            for ts, blob in rows:
+                buckets = {int(price): float(usd) for price, usd in iter_levels(blob)}
+                dwell, dwell_ts = note_dwell(dwell, dwell_ts, int(ts), buckets)
             with self.lock:
                 for ts, blob in self.mem:
                     if ts <= dwell_ts:
