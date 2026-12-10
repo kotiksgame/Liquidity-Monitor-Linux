@@ -542,7 +542,7 @@ class Chart(Gtk.DrawingArea):
         dwell = self.window.store.dwell_table()
         ready = self.window.store.dwell_ready()
         px, py, _pw, _ph = plot
-        width = 236
+        width = 268
         height = 22 + 16 * len(clusters)
         x = px + 12
         y = py + 10
@@ -1006,8 +1006,14 @@ class MainWindow(Gtk.Window):
                 color = "#e0a060"
                 tips.append(f"{info['title']}: {info['detail']}")
             parts.append(f'<span foreground="{color}">● {info["title"]}</span>')
-        recorded = self.store.span_seconds()
-        if recorded >= 60:
+        recorded = self.store.recorded_seconds()
+        if recorded >= 86400:
+            days = int(recorded // 86400)
+            hours = int((recorded % 86400) // 3600)
+            record = f"запись {days}д" if hours < 1 else f"запись {days}д {hours}ч"
+        elif recorded >= 3600:
+            record = f"запись {int(recorded // 3600)}ч {int((recorded % 3600) // 60)}м"
+        elif recorded >= 60:
             record = f"запись {int(recorded // 60)} мин"
         elif self.store.count():
             record = "запись только началась"
